@@ -151,7 +151,7 @@
           <li>Save scan history</li>
           <li>Additional scans 90p each</li>
         </ul>
-        <button class="plan-btn plan-btn-basic" id="btn-basic" onclick="switchPlan('basic')">Start Basic Plan</button>
+        <button class="plan-btn plan-btn-basic" id="btn-basic" data-unavailable disabled>Paid plans not available yet</button>
         <div class="overage-note">Cancel anytime.</div>
       </div>
 
@@ -169,7 +169,7 @@
           <li class="extra">Bulk upload (100+ images)</li>
           <li class="extra">Priority support</li>
         </ul>
-        <button class="plan-btn plan-btn-trader" id="btn-trader" onclick="switchPlan('trader')">Upgrade to Trader</button>
+        <button class="plan-btn plan-btn-trader" id="btn-trader" data-unavailable disabled>Paid plans not available yet</button>
         <div class="overage-note">Cancel anytime. Built for professionals.</div>
       </div>
     </div>
@@ -292,7 +292,7 @@
       if (!user) { doSignIn(); return; }
 
       // Find the button and show loading state
-      const btns = document.querySelectorAll('.plan-btn');
+      const btns = document.querySelectorAll('.plan-btn:not([data-unavailable])');
       btns.forEach(b => b.disabled = true);
 
       try {
@@ -403,7 +403,6 @@
           document.getElementById('btn-basic').disabled = true;
         } else if (plan === 'trader') {
           document.getElementById('btn-free').textContent = 'Downgrade';
-          document.getElementById('btn-basic').textContent = 'Downgrade';
           document.getElementById('btn-trader').textContent = 'Current Plan';
           document.getElementById('btn-trader').disabled = true;
         }
