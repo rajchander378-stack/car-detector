@@ -11,13 +11,21 @@ service cloud.firestore {
 
     // --- Users ---
     // Users can read/write their own document. Admins can read/update any user.
-    // Users cannot change their own plan fields — only admins can.
+    // Users cannot give themselves anything paid for: their plan may only go back to free and their scan credits may
+    // only go down. Admins (and the payment server, which bypasses these rules) grant both.
     match /users/{userId} {
       allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
       allow update: if request.auth != null && request.auth.uid == userId
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['plan', 'plan_started_at', 'plan_expires_at']);
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['plan_started_at', 'plan_expires_at'])
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['plan'])
+          || request.resource.data.get('plan', 'free') == 'free')
+        && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['scan_credits'])
+          || request.resource.data.get('scan_credits', 0) < resource.data.get('scan_credits', 0));
       allow update: if isAdmin();
-      allow create: if request.auth != null && request.auth.uid == userId;
+      allow create: if request.auth != null && request.auth.uid == userId
+        && request.resource.data.get('plan', 'free') == 'free'
+        && request.resource.data.get('scan_credits', 0) == 0
+        && !request.resource.data.keys().hasAny(['plan_started_at', 'plan_expires_at']);
       allow delete: if request.auth != null && request.auth.uid == userId;
 
       // Saved scans subcollection — owner only
@@ -36,10 +44,17 @@ service cloud.firestore {
         allow write: if false; // Only written by Cloud Run webhook
       }
 
-      // Usage tracking subcollection — owner can read/write, admins can read
+      // Usage tracking subcollection — the owner's counts may only go up, so a monthly allowance cannot be reset.
+      // Admins can read and reset them.
       match /usage/{monthId} {
         allow read: if request.auth != null && (request.auth.uid == userId || isAdmin());
-        allow create, update: if request.auth != null && request.auth.uid == userId;
+        allow create: if request.auth != null && request.auth.uid == userId
+          && request.resource.data.get('valuation_scans', 0) >= 0
+          && request.resource.data.get('ai_only_scans', 0) >= 0;
+        allow update: if request.auth != null && request.auth.uid == userId
+          && request.resource.data.get('valuation_scans', 0) >= resource.data.get('valuation_scans', 0)
+          && request.resource.data.get('ai_only_scans', 0) >= resource.data.get('ai_only_scans', 0);
+        allow create, update: if isAdmin();
       }
     }
 
