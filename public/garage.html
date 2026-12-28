@@ -770,7 +770,7 @@
           let vdglFailed = false;
           try {
             const params = new URLSearchParams({ vrm: plate, package: 'DataPackage2' });
-            const resp = await fetch('/api/vdgl?' + params.toString());
+            const resp = await fetch('/api/vdgl?' + params.toString(), { headers: { Authorization: 'Bearer ' + await auth.currentUser.getIdToken() } });
             if (!resp.ok) throw new Error('Lookup failed (HTTP ' + resp.status + ')');
             const json = await resp.json();
             if (json.error) throw new Error(json.error);
@@ -1722,7 +1722,7 @@
     // ── VDGL API call (shared) ──
     async function callVdglApi(plate, packageName) {
       const params = new URLSearchParams({ vrm: plate, package: packageName });
-      const resp = await fetch('/api/vdgl?' + params.toString());
+      const resp = await fetch('/api/vdgl?' + params.toString(), { headers: { Authorization: 'Bearer ' + await auth.currentUser.getIdToken() } });
       if (!resp.ok) throw new Error('VDGL proxy returned HTTP ' + resp.status);
       const json = await resp.json();
       if (json.error) throw new Error(json.error);

@@ -26,7 +26,7 @@ function hashVrm(vrm) {
 function callVdglHttpRequest(vrm, packageName, mileage) {
   return new Promise((resolve, reject) => {
     const params = new URLSearchParams({
-      ApiKey: process.env.VDGL_API_KEY,
+      ApiKey: (process.env.VDGL_API_KEY || '').trim(),
       PackageName: packageName,
       Vrm: vrm,
     });
@@ -156,49 +156,91 @@ exports.vdglLookup = functions.runWith({ secrets: ['VDGL_API_KEY'] }).https.onCa
 });
 
 // ─── HTTP proxy for web app ────────────────────────────────────────────────────
-// Kept unchanged for web compatibility. uid is null on these calls.
-exports.vdglProxy = functions.runWith({ secrets: ['VDGL_API_KEY'] }).https.onRequest((req, res) => {
-  res.set('Access-Control-Allow-Origin', '*');
-  res.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.set('Access-Control-Allow-Headers', 'Content-Type');
+// Signed-in users only, because every lookup costs money. The pages reach it on their own origin (the Hosting
+// rewrite /api/vdgl), so no cross-origin headers are sent.
+const DAILY_LIMIT_PER_USER = 10;   // lookups per signed-in user per day (UTC)
+const DAILY_LIMIT_ALL_USERS = 40;  // all non-admin users together per day
+const DAILY_LIMIT_ADMIN = 200;     // each admin, for bulk uploads
+const PLATE = /^[A-Z0-9]{1,8}$/;
 
-  if (req.method === 'OPTIONS') {
-    return res.status(204).send('');
+async function signedInUser(req) {
+  const match = /^Bearer (.+)$/.exec(req.get('authorization') || '');
+  if (!match) return null;
+  try {
+    const token = await admin.auth().verifyIdToken(match[1]);
+    return token.firebase?.sign_in_provider === 'anonymous' ? null : token;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function isAdminUser(token) {
+  if (!token.email || !token.email_verified) return false;
+  const doc = await db.collection('config').doc('admin').get();
+  return (doc.data()?.admin_emails || []).includes(token.email);
+}
+
+// Counts the lookup before it is made, in one transaction, so parallel requests cannot slip past a limit.
+// vdgl_limits is not listed in firestore.rules, so only this server code can read or write it.
+function reserveLookup(uid, isAdmin) {
+  const day = new Date().toISOString().slice(0, 10);
+  const mineRef = db.collection('vdgl_limits').doc(day + '_' + uid);
+  const allRef = db.collection('vdgl_limits').doc(day + '_all_users');
+  return db.runTransaction(async (tx) => {
+    const [mineDoc, allDoc] = await tx.getAll(mineRef, allRef);
+    const mine = mineDoc.data()?.calls || 0;
+    const everyone = allDoc.data()?.calls || 0;
+    const full = isAdmin
+      ? mine >= DAILY_LIMIT_ADMIN
+      : mine >= DAILY_LIMIT_PER_USER || everyone >= DAILY_LIMIT_ALL_USERS;
+    if (full) return false;
+    tx.set(mineRef, { calls: mine + 1 });
+    if (!isAdmin) tx.set(allRef, { calls: everyone + 1 });
+    return true;
+  });
+}
+
+exports.vdglProxy = functions.runWith({ secrets: ['VDGL_API_KEY'], maxInstances: 5 }).https.onRequest(async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  if (req.method !== 'GET') {
+    return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const vrm = req.query.vrm || req.body?.vrm;
-  const packageName = req.query.package || req.body?.package || 'DataPackage2';
-  const source = req.query.source || req.body?.source || 'web';
+  try {
+    const token = await signedInUser(req);
+    if (!token) {
+      return res.status(401).json({ error: 'Please sign in to look up a vehicle.' });
+    }
 
-  if (!vrm) {
-    return res.status(400).json({ error: 'Missing vrm parameter' });
+    const vrm = String(req.query.vrm || '').toUpperCase().replace(/\s/g, '');
+    const packageName = String(req.query.package || 'DataPackage2');
+    if (!PLATE.test(vrm)) {
+      return res.status(400).json({ error: 'Missing or invalid registration' });
+    }
+    if (!Object.prototype.hasOwnProperty.call(PACKAGE_COSTS, packageName)) {
+      return res.status(400).json({ error: 'Unknown data package' });
+    }
+    if (!(await reserveLookup(token.uid, await isAdminUser(token)))) {
+      return res.status(429).json({ error: 'Daily lookup limit reached. Try again tomorrow.' });
+    }
+
+    let statusCode = 0;
+    try {
+      const reply = await callVdglHttpRequest(vrm, packageName);
+      statusCode = reply.statusCode;
+      // Never pass the key back to the browser, even if the provider echoes the request.
+      const key = (process.env.VDGL_API_KEY || '').trim();
+      const json = JSON.parse(key ? reply.body.split(key).join('[removed]') : reply.body);
+      const success = statusCode === 200 && json.ResponseInformation?.IsSuccessStatusCode !== false;
+      logVdglCall(packageName, vrm, success, statusCode, 'web', token.uid);
+      return res.status(statusCode).json(json);
+    } catch (e) {
+      logVdglCall(packageName, vrm, false, statusCode, 'web', token.uid);
+      console.error('VDGL request failed:', e.code || e.name);
+      return res.status(502).json({ error: 'Vehicle lookup failed' });
+    }
+  } catch (e) {
+    console.error('vdglProxy failed:', e.code || e.name);
+    return res.status(500).json({ error: 'Vehicle lookup failed' });
   }
-
-  const params = new URLSearchParams({
-    ApiKey: process.env.VDGL_API_KEY,
-    PackageName: packageName,
-    Vrm: vrm,
-  });
-
-  const url = VDGL_BASE + '/r2/lookup?' + params.toString();
-
-  https.get(url, (apiRes) => {
-    let data = '';
-    apiRes.on('data', (chunk) => { data += chunk; });
-    apiRes.on('end', () => {
-      try {
-        const json = JSON.parse(data);
-        const success = apiRes.statusCode === 200
-          && json.ResponseInformation?.IsSuccessStatusCode !== false;
-        logVdglCall(packageName, vrm, success, apiRes.statusCode, source, null);
-        res.status(apiRes.statusCode).json(json);
-      } catch (e) {
-        logVdglCall(packageName, vrm, false, apiRes.statusCode, source, null);
-        res.status(500).json({ error: 'Failed to parse VDGL response' });
-      }
-    });
-  }).on('error', (err) => {
-    logVdglCall(packageName, vrm, false, 0, source, null);
-    res.status(500).json({ error: 'VDGL request failed: ' + err.message });
-  });
 });
